@@ -128,7 +128,7 @@ services:
       args:
         GO_IMAGE: ${GO_IMAGE:-golang:1.22-alpine}
         RUNTIME_IMAGE: ${RUNTIME_IMAGE:-alpine:3.20}
-    image: newapi-lb-manager:latest
+    image: ${MANAGER_IMAGE:-zukedog/zuke-newapi-cluster-manager:latest}
     container_name: newapi-lb-manager
     ports:
       - "${LB_MANAGER_PORT:-8080}:8080"
@@ -169,7 +169,7 @@ services:
       args:
         NODE_IMAGE: ${NODE_IMAGE:-node:22-alpine}
         NGINX_IMAGE: ${NGINX_IMAGE:-nginx:1.27-alpine}
-    image: newapi-lb-dashboard:latest
+    image: ${DASHBOARD_IMAGE:-zukedog/zuke-newapi-cluster-dashboard:latest}
     container_name: newapi-lb-dashboard
     ports:
       - "${LB_DASHBOARD_PORT:-8090}:80"
