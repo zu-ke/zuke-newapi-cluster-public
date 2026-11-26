@@ -48,7 +48,8 @@ const Dashboard: React.FC = () => {
   // WebSocket connection with auto-reconnect
   useEffect(() => {
     const connectWebSocket = () => {
-      const wsUrl = import.meta.env.VITE_WS_URL || 'ws://localhost:8080/ws';
+      const proto = window.location.protocol === 'https:' ? 'wss' : 'ws';
+      const wsUrl = import.meta.env.VITE_WS_URL || `${proto}://${window.location.host}/api/ws`;
       const ws = new WebSocket(wsUrl);
 
       ws.onopen = () => {

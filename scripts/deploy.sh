@@ -18,6 +18,10 @@
 #    ./scripts/deploy.sh --force      # 重建 .env（旧文件自动备份，密钥会更换）
 #    ./scripts/deploy.sh --env-only   # 只生成 .env，不启动服务
 #
+#  说明:
+#    已存在 .env 时默认保留现有键值，并自动补齐缺失的全部配置项；
+#    只有使用 --force 才会整体重置配置并更换随机密钥。
+#
 #  可用环境变量覆盖:
 #    HEALTH_WAIT_TIMEOUT   等待容器健康的超时秒数（默认 300）
 #    HTTP_WAIT_TIMEOUT     单个 HTTP 探测的超时秒数（默认 60）
@@ -45,9 +49,8 @@ COMPOSE_DIR=""
 ENV_FILE="${ENV_FILE:-}"
 
 DEFAULT_HEALTH_URLS=(
-  "http://localhost:3001/api/status"
-  "http://localhost:3002/api/status"
-  "http://localhost/health"
+  "http://localhost:8080/health"
+  "http://localhost:8090/"
 )
 
 # ------------------------------------------------------------
@@ -95,6 +98,7 @@ usage() {
     <项目根>/backend/docker-compose.yml
     <项目根>/docker/docker-compose.yml
   .env 默认生成在 compose 文件所在目录。
+  已存在 .env 时保留现有键值并补齐缺失配置；--force 才会整体重置。
 USAGE
 }
 
@@ -182,20 +186,6 @@ check_dependencies() {
   ok "Compose: $("${COMPOSE_BIN[@]}" version 2>/dev/null | head -n1 || true)"
   ok "Compose 文件: ${COMPOSE_FILE_PATH}"
   ok "配置文件: ${ENV_FILE}"
-
-  if [[ -f "${COMPOSE_DIR}/nginx.conf" ]]; then
-    info "已找到 nginx.conf"
-  else
-    warn "未找到 ${COMPOSE_DIR}/nginx.conf；若 compose 使用 Nginx 挂载该文件，Nginx 可能启动失败。"
-  fi
-
-  mkdir -p \
-    "${COMPOSE_DIR}/init-db" \
-    "${COMPOSE_DIR}/data/node1" \
-    "${COMPOSE_DIR}/data/node2" \
-    "${COMPOSE_DIR}/logs/node1" \
-    "${COMPOSE_DIR}/logs/node2" \
-    "${COMPOSE_DIR}/logs/nginx" 2>/dev/null || true
 }
 
 # ------------------------------------------------------------
@@ -233,9 +223,10 @@ write_env_template() {
   local session_secret="$1"
   local crypto_secret="$2"
   local db_password="$3"
-  local sed_tmp="${ENV_FILE}.tmp.$$"
+  local target_file="$4"
+  local sed_tmp="${target_file}.tmp.$$"
 
-  cat > "$ENV_FILE" <<'ENV_TEMPLATE'
+  cat > "$target_file" <<'ENV_TEMPLATE'
 # ============================================================
 #  New API Horizon 负载均衡系统 · 环境变量配置
 #  生成器: scripts/deploy.sh
@@ -263,17 +254,33 @@ GOGC=200
 # ------------------------------------------------------------
 # 数据库配置（PostgreSQL）
 # ------------------------------------------------------------
+# root compose 使用 DB_PASSWORD；同时提供 POSTGRES_PASSWORD 兼容 backend compose
+DB_PASSWORD=__DB_PASSWORD__
 POSTGRES_PASSWORD=__DB_PASSWORD__
 # 连接池参数直接写入 DSN，与下方 DB_* 保持一致
-SQL_DSN="postgres://postgres:${POSTGRES_PASSWORD}@postgres:5432/loadbalancer?sslmode=disable&pool_max_conns=500&pool_min_conns=100"
+SQL_DSN="postgresql://newapi:${DB_PASSWORD}@postgres:5432/newapi?sslmode=disable&pool_max_conns=500&pool_min_conns=100"
 LOG_SQL_DSN=
 DB_HOST=postgres
 DB_PORT=5432
-DB_NAME=loadbalancer
-DB_USER=postgres
+DB_NAME=newapi
+DB_USER=newapi
 DB_MAX_OPEN_CONNS=500
 DB_MAX_IDLE_CONNS=200
 DB_CONN_MAX_LIFETIME=3600
+
+# ------------------------------------------------------------
+# PostgreSQL 容器性能参数（docker-compose 构建/启动参数）
+# ------------------------------------------------------------
+PG_MAX_CONNECTIONS=1000
+PG_SHARED_BUFFERS=8GB
+PG_EFFECTIVE_CACHE_SIZE=24GB
+PG_WORK_MEM=64MB
+PG_MAINTENANCE_WORK_MEM=2GB
+PG_MAX_WORKER_PROCESSES=32
+PG_MAX_PARALLEL_WORKERS=32
+PG_MAX_PARALLEL_WORKERS_PER_GATHER=8
+PG_MIN_WAL_SIZE=4GB
+PG_MAX_WAL_SIZE=16GB
 
 # ------------------------------------------------------------
 # Redis 配置
@@ -289,6 +296,14 @@ REDIS_WRITE_TIMEOUT=3s
 REDIS_POOL_TIMEOUT=4s
 REDIS_IDLE_TIMEOUT=300s
 REDIS_IDLE_CHECK_FREQUENCY=60s
+
+# ------------------------------------------------------------
+# Redis 容器性能参数（docker-compose 构建/启动参数）
+# ------------------------------------------------------------
+REDIS_MAXMEMORY=16gb
+REDIS_MAXMEMORY_POLICY=allkeys-lru
+REDIS_MAXCLIENTS=50000
+REDIS_TCP_BACKLOG=4096
 
 # ------------------------------------------------------------
 # 缓存配置
@@ -439,13 +454,26 @@ DEBUG_MODE=false
 GRACEFUL_SHUTDOWN_TIMEOUT=60
 
 # ------------------------------------------------------------
-# 部署拓扑（兼容旧版配置模板）
+# 部署拓扑与端口
 # ------------------------------------------------------------
 LB_MANAGER_PORT=8080
 LB_API_PORT=8081
 LB_PROXY_PORT=8082
+LB_DASHBOARD_PORT=8090
 MONITOR_INTERVAL=5
 INSTANCE_COUNT=2
+
+# ------------------------------------------------------------
+# 镜像与构建参数（docker-compose 构建时使用）
+# ------------------------------------------------------------
+GOPROXY=https://proxy.golang.org,direct
+GO_IMAGE=golang:1.26-alpine
+RUNTIME_IMAGE=alpine:3.20
+NODE_IMAGE=node:22-alpine
+NGINX_IMAGE=nginx:1.27-alpine
+MANAGER_IMAGE=zukedog/zuke-newapi-cluster-manager:latest
+DASHBOARD_IMAGE=zukedog/zuke-newapi-cluster-dashboard:latest
+AUTO_UPDATE_IMAGE=calciumion/new-api-horizon:latest
 
 # ------------------------------------------------------------
 # New API 服务（new-api 镜像支持的高吞吐参数）
@@ -502,6 +530,8 @@ CURRENT_VERSION=latest
 HEALTH_CHECK_URL=http://localhost:3001
 HEALTH_CHECK_PATH=/api/status
 CRON_EXPRESSION="0 */5 * * * *"
+# AUTO_UPDATE_CRON 为 CRON_EXPRESSION 的兜底别名，保持两者一致
+AUTO_UPDATE_CRON="0 */5 * * * *"
 ENABLE_AUTO_UPDATE=true
 AUTO_ROLLBACK=true
 
@@ -522,22 +552,79 @@ ENV_TEMPLATE
     -e "s|__SESSION_SECRET__|${session_secret}|g" \
     -e "s|__CRYPTO_SECRET__|${crypto_secret}|g" \
     -e "s|__DB_PASSWORD__|${db_password}|g" \
-    "$ENV_FILE" > "$sed_tmp"
+    "$target_file" > "$sed_tmp"
 
-  mv "$sed_tmp" "$ENV_FILE"
+  mv "$sed_tmp" "$target_file"
+}
+
+# 将旧 .env 中的键值合并进新模板：
+#   - 现有键值一律保留（不轮换密钥、不改动已有配置）
+#   - 模板中缺失的键用高性能默认值补齐
+#   - 旧文件中模板之外的键追加保留
+merge_env_file() {
+  local old_env="$1"
+  local new_env="$2"
+  local merged="${new_env}.merged"
+  local -A old_values=()
+  local -A seen=()
+  local line key required_key
+
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    [[ -z "$line" || "$line" == \#* ]] && continue
+    if [[ "$line" =~ ^([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]]; then
+      old_values["${BASH_REMATCH[1]}"]="${BASH_REMATCH[2]}"
+    fi
+  done < "$old_env"
+
+  # 密钥类变量为空视为未配置，改用新生成的值，避免 compose 的 :? 校验失败
+  for required_key in SESSION_SECRET CRYPTO_SECRET DB_PASSWORD POSTGRES_PASSWORD; do
+    if [[ -z "${old_values[$required_key]:-}" ]]; then
+      unset "old_values[$required_key]"
+    fi
+  done
+
+  # 两套 compose 的数据库密码变量名保持同值
+  if [[ -z "${old_values[DB_PASSWORD]+x}" && -n "${old_values[POSTGRES_PASSWORD]+x}" ]]; then
+    old_values[DB_PASSWORD]="${old_values[POSTGRES_PASSWORD]}"
+  elif [[ -z "${old_values[POSTGRES_PASSWORD]+x}" && -n "${old_values[DB_PASSWORD]+x}" ]]; then
+    old_values[POSTGRES_PASSWORD]="${old_values[DB_PASSWORD]}"
+  fi
+
+  {
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      if [[ "$line" =~ ^([A-Za-z_][A-Za-z0-9_]*)= ]]; then
+        key="${BASH_REMATCH[1]}"
+        if [[ -n "${old_values[$key]+x}" ]]; then
+          printf '%s=%s\n' "$key" "${old_values[$key]}"
+          seen["$key"]=1
+        else
+          printf '%s\n' "$line"
+        fi
+      else
+        printf '%s\n' "$line"
+      fi
+    done < "$new_env"
+
+    if (( ${#old_values[@]} > 0 )); then
+      local -a extra_keys=()
+      for key in "${!old_values[@]}"; do
+        [[ -n "${seen[$key]+x}" ]] || extra_keys+=("$key")
+      done
+      if (( ${#extra_keys[@]} > 0 )); then
+        printf '\n# ----- 旧配置中模板之外的自定义变量（保留） -----\n'
+        while IFS= read -r key; do
+          printf '%s=%s\n' "$key" "${old_values[$key]}"
+        done < <(printf '%s\n' "${extra_keys[@]}" | sort)
+      fi
+    fi
+  } > "$merged"
+
+  mv "$merged" "$new_env"
 }
 
 prepare_env_file() {
   step "2/5" "生成随机密钥并创建 .env"
-
-  if [[ -f "$ENV_FILE" && "$FORCE_ENV" != "true" ]]; then
-    ok "检测到已有 ${ENV_FILE}，保留现有配置，不覆盖。"
-    if ! grep -q '^#  生成器: scripts/deploy.sh' "$ENV_FILE" 2>/dev/null; then
-      warn "现有 .env 可能不包含全部高性能配置项；"
-      warn "如需按最新模板重建配置，请执行: ./${SCRIPT_NAME} --force（会更换密钥）"
-    fi
-    return 0
-  fi
 
   local session_secret crypto_secret db_password
   info "生成 SESSION_SECRET / CRYPTO_SECRET / 数据库密码（64 位十六进制）..."
@@ -545,21 +632,32 @@ prepare_env_file() {
   crypto_secret="$(generate_secret)"
   db_password="$(generate_secret)"
 
+  local template_file
+  template_file="$(mktemp "${TMPDIR:-/tmp}/newapi-env.XXXXXX")"
+  info "渲染覆盖全部受支持环境变量的高性能默认配置..."
+  write_env_template "$session_secret" "$crypto_secret" "$db_password" "$template_file"
+
   if [[ -f "$ENV_FILE" ]]; then
     local backup="${ENV_FILE}.bak.$(date +%Y%m%d%H%M%S)"
     cp -p "$ENV_FILE" "$backup"
     warn "已备份旧配置到: ${backup}"
+
+    if [[ "$FORCE_ENV" == "true" ]]; then
+      mv "$template_file" "$ENV_FILE"
+      warn "--force 已重置全部配置并更换密钥；"
+      warn "若沿用已有的 PostgreSQL 数据卷，请同步更新数据库密码，否则服务将无法连接数据库。"
+    else
+      info "检测到已有 ${ENV_FILE}：保留现有键值，补齐缺失的高性能配置项..."
+      merge_env_file "$ENV_FILE" "$template_file"
+      mv "$template_file" "$ENV_FILE"
+      ok "已合并为完整配置（现有键值保持不变）"
+    fi
+  else
+    mv "$template_file" "$ENV_FILE"
+    ok "配置文件已生成: ${ENV_FILE}"
   fi
 
-  info "写入覆盖全部受支持环境变量的高性能默认配置..."
-  write_env_template "$session_secret" "$crypto_secret" "$db_password"
   chmod 600 "$ENV_FILE" 2>/dev/null || true
-  ok "配置文件已生成: ${ENV_FILE}"
-
-  if [[ "$FORCE_ENV" == "true" ]]; then
-    warn "注意: --force 会更换 SESSION_SECRET / CRYPTO_SECRET / POSTGRES_PASSWORD。"
-    warn "若沿用已有的 PostgreSQL 数据卷，请同步更新数据库用户密码，否则服务将无法连接数据库。"
-  fi
 }
 
 # ------------------------------------------------------------
@@ -713,6 +811,24 @@ probe_http_endpoints() {
 # ------------------------------------------------------------
 # 6) 部署结果与访问地址
 # ------------------------------------------------------------
+env_value() {
+  local key="$1"
+  local default_value="$2"
+  local value=""
+
+  if [[ -f "$ENV_FILE" ]]; then
+    value="$(grep -E "^${key}=" "$ENV_FILE" 2>/dev/null | tail -n1 | cut -d= -f2- || true)"
+    value="${value%\"}"
+    value="${value#\"}"
+  fi
+
+  if [[ -n "$value" ]]; then
+    printf '%s' "$value"
+  else
+    printf '%s' "$default_value"
+  fi
+}
+
 print_access_info() {
   local server_ip=""
   server_ip="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
@@ -721,6 +837,11 @@ print_access_info() {
   fi
 
   local compose_display="${COMPOSE_BIN[*]}"
+  local manager_port api_port proxy_port dashboard_port
+  manager_port="$(env_value LB_MANAGER_PORT 8080)"
+  api_port="$(env_value LB_API_PORT 8081)"
+  proxy_port="$(env_value LB_PROXY_PORT 8082)"
+  dashboard_port="$(env_value LB_DASHBOARD_PORT 8090)"
 
   step "5/5" "部署完成"
 
@@ -728,19 +849,20 @@ print_access_info() {
 ${C_GREEN}${C_BOLD}所有服务已启动并通过健康检查。${C_RESET}
 
 ${C_BOLD}访问地址（本机）${C_RESET}
-  系统入口 (Nginx) : http://localhost          # 80
-  系统入口 (HTTPS) : https://localhost         # 443，需自备证书
-  New API 实例 1   : http://localhost:3001
-  New API 实例 2   : http://localhost:3002
-  健康检查         : http://localhost:3001/api/status
+  管理界面    : http://localhost:${manager_port}
+  API 接口    : http://localhost:${api_port}
+  LB 代理入口 : http://localhost:${proxy_port}
+  监控面板    : http://localhost:${dashboard_port}
+  健康检查    : http://localhost:${manager_port}/health
 
 ${C_BOLD}访问地址（外部）${C_RESET}
-  http://${server_ip}
-  http://${server_ip}:3001
+  http://${server_ip}:${manager_port}
+  http://${server_ip}:${dashboard_port}
 
-${C_BOLD}数据服务${C_RESET}
-  PostgreSQL : localhost:5432   库: loadbalancer   用户: postgres
-  Redis      : localhost:6379
+${C_BOLD}集群内部服务（仅容器网络）${C_RESET}
+  PostgreSQL : postgres:5432   库: newapi   用户: newapi
+  Redis      : redis:6379
+  New API    : instance-1:3000   instance-2:3000
 
 ${C_BOLD}配置与运维${C_RESET}
   配置文件   : ${ENV_FILE}

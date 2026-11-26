@@ -1,0 +1,15 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "dashboard",
+      "url": "http://localhost:8090",
+      "port": 8090
+    },
+    {
+      "name": "manager-api",
+      "url": "http://localhost:8080",
+      "port": 8080
+    }
+  ]
+}

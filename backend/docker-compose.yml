@@ -236,6 +236,10 @@ services:
     image: redis:7-alpine
     container_name: newapi-redis
     restart: unless-stopped
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
     command:
       - redis-server
       - --maxmemory
@@ -301,6 +305,11 @@ services:
     image: calciumion/new-api-horizon:latest   # 官方镜像可改为 calciumion/new-api:latest
     container_name: newapi-instance-1
     restart: unless-stopped
+    stop_grace_period: 30s
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
     environment:
       <<: *newapi-env
       NODE_TYPE: "master"
@@ -339,6 +348,11 @@ services:
     image: calciumion/new-api-horizon:latest   # 官方镜像可改为 calciumion/new-api:latest
     container_name: newapi-instance-2
     restart: unless-stopped
+    stop_grace_period: 30s
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
     environment:
       <<: *newapi-env
       NODE_TYPE: "slave"
@@ -380,6 +394,11 @@ services:
     #   context: .
     container_name: newapi-lb-manager
     restart: unless-stopped
+    stop_grace_period: 30s
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
     environment:
       <<: *newapi-env
       PORT: "8080"

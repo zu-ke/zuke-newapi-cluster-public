@@ -1,9 +1,11 @@
-# 基础镜像可通过构建参数替换（国内环境可指向镜像加速源）
+# 基础镜像与模块代理均可通过构建参数替换（国内环境可指向加速源）
 ARG GO_IMAGE=golang:1.26-alpine
 ARG RUNTIME_IMAGE=alpine:3.20
 
 # ---------- 构建阶段 ----------
 FROM ${GO_IMAGE} AS builder
+ARG GOPROXY=https://proxy.golang.org,direct
+ENV GOPROXY=${GOPROXY}
 WORKDIR /src
 RUN apk add --no-cache git ca-certificates
 COPY go.mod go.sum ./

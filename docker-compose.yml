@@ -11,7 +11,7 @@ x-newapi-env: &newapi-env
   TZ: ${TZ:-Asia/Shanghai}
   SESSION_SECRET: ${SESSION_SECRET:?SESSION_SECRET is required}
   CRYPTO_SECRET: ${CRYPTO_SECRET:?CRYPTO_SECRET is required}
-  SQL_DSN: postgresql://newapi:${DB_PASSWORD}@postgres:5432/newapi?sslmode=disable&pool_max_conns=200&pool_min_conns=50
+  SQL_DSN: postgresql://newapi:${DB_PASSWORD}@postgres:5432/newapi?sslmode=disable
   REDIS_CONN_STRING: redis://redis:6379/0?pool_size=2000&max_retries=3
   NODE_TYPE: slave
   MEMORY_CACHE_ENABLED: "true"
@@ -93,6 +93,7 @@ services:
     container_name: newapi-instance-1
     environment:
       <<: *newapi-env
+      NODE_TYPE: master
     depends_on:
       postgres: {condition: service_healthy}
       redis: {condition: service_healthy}
@@ -126,8 +127,9 @@ services:
     build:
       context: ./backend
       args:
-        GO_IMAGE: ${GO_IMAGE:-golang:1.22-alpine}
+        GO_IMAGE: ${GO_IMAGE:-golang:1.26-alpine}
         RUNTIME_IMAGE: ${RUNTIME_IMAGE:-alpine:3.20}
+        GOPROXY: ${GOPROXY:-https://proxy.golang.org,direct}
     image: ${MANAGER_IMAGE:-zukedog/zuke-newapi-cluster-manager:latest}
     container_name: newapi-lb-manager
     ports:
@@ -137,6 +139,8 @@ services:
     environment:
       PORT: "8080"
       LB_PROXY_PORT: "8082"
+      SESSION_SECRET: ${SESSION_SECRET:?SESSION_SECRET is required}
+      DATA_PATH: /app/data/servers.json
       INSTANCES: "instance-1:3000,instance-2:3000"
       MONITOR_INTERVAL: "5"
       LB_CPU_WEIGHT: "0.3"
@@ -173,6 +177,8 @@ services:
     container_name: newapi-lb-dashboard
     ports:
       - "${LB_DASHBOARD_PORT:-8090}:80"
+    environment:
+      LB_ADMIN_TOKEN: ${SESSION_SECRET:?SESSION_SECRET is required}
     depends_on:
       - lb-manager
     networks: [newapi-net]

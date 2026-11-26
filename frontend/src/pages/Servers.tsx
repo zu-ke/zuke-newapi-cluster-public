@@ -62,7 +62,7 @@ export default function Servers() {
 
   const fetchServers = async () => {
     try {
-      const response = await fetch('http://localhost:8080/api/servers');
+      const response = await fetch('//servers');
       const data = await response.json();
       setServers(data.data || []);
     } catch (error) {
@@ -86,8 +86,8 @@ export default function Servers() {
 
     try {
       const url = editingServer
-        ? `http://localhost:8080/api/servers/${editingServer.id}`
-        : 'http://localhost:8080/api/servers';
+        ? `//servers/${editingServer.id}`
+        : '//servers';
 
       const response = await fetch(url, {
         method: editingServer ? 'PUT' : 'POST',
@@ -114,7 +114,7 @@ export default function Servers() {
     }
 
     try {
-      const response = await fetch(`http://localhost:8080/api/servers/${id}`, {
+      const response = await fetch(`//servers/${id}`, {
         method: 'DELETE'
       });
 
@@ -139,7 +139,7 @@ export default function Servers() {
     setDeployLogs(prev => ({ ...prev, [serverId]: ['[部署] 开始部署...'] }));
 
     try {
-      const response = await fetch(`http://localhost:8080/api/servers/${serverId}/deploy`, {
+      const response = await fetch(`//servers/${serverId}/deploy`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

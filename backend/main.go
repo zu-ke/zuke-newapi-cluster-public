@@ -17,6 +17,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"golang.org/x/time/rate"
 
+	"newapi-lb/pkg/api"
 	lbproxy "newapi-lb/pkg/proxy"
 )
 
@@ -442,6 +443,13 @@ func setupRoutes(router *gin.Engine, config *Config) {
 
 	// WebSocket路由
 	router.GET("/ws", WebSocketHandler(config))
+
+	// 管理 API（面板同源代理，凭 SESSION_SECRET 通过 Bearer 访问）
+	store := api.NewStore(getEnv("DATA_PATH", "data/servers.json"))
+	handler := api.NewHandler(store)
+	publicApi := router.Group("/api")
+	publicApi.Use(AdminTokenMiddleware(config))
+	handler.Register(publicApi)
 }
 
 // 中间件实现
@@ -495,6 +503,19 @@ func RateLimitMiddleware(rps int, burst int) gin.HandlerFunc {
 				"error": "Rate limit exceeded",
 				"retry_after": "1s",
 			})
+			c.Abort()
+			return
+		}
+		c.Next()
+	}
+}
+
+// AdminTokenMiddleware 面板与 CLI 使用的令牌校验
+func AdminTokenMiddleware(config *Config) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		token := strings.TrimPrefix(c.GetHeader("Authorization"), "Bearer ")
+		if token == "" || token != config.SessionSecret {
+			c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
 			c.Abort()
 			return
 		}
