@@ -259,7 +259,7 @@ export default function Servers() {
               {servers.length === 0 ? (
                 <tr>
                   <td colSpan={8} className="px-6 py-12 text-center text-gray-500">
-                    暂无服务器，点击右上��"添加服务器"开始配置
+                    暂无服务器，点击右上角「添加服务器」开始配置
                   </td>
                 </tr>
               ) : (

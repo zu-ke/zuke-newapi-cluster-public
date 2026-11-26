@@ -32,6 +32,12 @@
 
 set -Eeuo pipefail
 
+# 依赖 bash 4+（关联数组等特性）
+if (( BASH_VERSINFO[0] < 4 )); then
+  echo "需要 bash 4.0 及以上版本（当前 ${BASH_VERSION}）。" >&2
+  exit 1
+fi
+
 # ------------------------------------------------------------
 # 基础路径与全局变量
 # ------------------------------------------------------------
@@ -466,7 +472,7 @@ INSTANCE_COUNT=2
 # ------------------------------------------------------------
 # 镜像与构建参数（docker-compose 构建时使用）
 # ------------------------------------------------------------
-GOPROXY=https://proxy.golang.org,direct
+GOPROXY=https://goproxy.cn,direct
 GO_IMAGE=golang:1.26-alpine
 RUNTIME_IMAGE=alpine:3.20
 NODE_IMAGE=node:22-alpine
