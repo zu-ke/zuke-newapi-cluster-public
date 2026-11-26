@@ -1,0 +1,48 @@
+# 环境变量
+.env
+.env.local
+*.env
+
+# 编译产物
+backend/bin/
+frontend/build/
+frontend/dist/
+*.exe
+*.dll
+*.so
+*.dylib
+
+# 日志
+*.log
+logs/
+
+# 数据库
+*.db
+*.sqlite
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# 依赖
+node_modules/
+vendor/
+
+# 操作系统
+.DS_Store
+Thumbs.db
+
+# 临时文件
+tmp/
+temp/
+*.tmp
+
+# Docker
+.dockerignore
+
+# 本地环境变量与密钥
+.env.*.local
+deploy.txt

@@ -1,0 +1,187 @@
+name: newapi-lb
+
+# ============================================================
+# New API Horizon 高性能负载均衡系统
+# 部署: docker compose up -d
+# 管理: http://<host>:8080  API: 8081  代理入口: 8082
+# ============================================================
+
+x-newapi-env: &newapi-env
+  PORT: 3000
+  TZ: ${TZ:-Asia/Shanghai}
+  SESSION_SECRET: ${SESSION_SECRET:?SESSION_SECRET is required}
+  CRYPTO_SECRET: ${CRYPTO_SECRET:?CRYPTO_SECRET is required}
+  SQL_DSN: postgresql://newapi:${DB_PASSWORD}@postgres:5432/newapi?sslmode=disable&pool_max_conns=200&pool_min_conns=50
+  REDIS_CONN_STRING: redis://redis:6379/0?pool_size=2000&max_retries=3
+  NODE_TYPE: slave
+  MEMORY_CACHE_ENABLED: "true"
+  SYNC_FREQUENCY: "60"
+  CHANNEL_UPDATE_FREQUENCY: "30"
+  BATCH_UPDATE_ENABLED: "true"
+  BATCH_UPDATE_INTERVAL: "1"
+  REDIS_POOL_SIZE: "2000"
+  STREAM_OPTIMIZATION_ENABLED: "true"
+  MAX_CONCURRENT_REQUESTS: "10000"
+  REQUEST_QUEUE_SIZE: "50000"
+  WORKER_POOL_SIZE: "1000"
+  BUFFER_SIZE: "65536"
+  KEEP_ALIVE_ENABLED: "true"
+  KEEP_ALIVE_TIMEOUT: "90"
+  HTTP2_ENABLED: "true"
+  LOG_LEVEL: info
+  METRICS_ENABLED: "true"
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: newapi-postgres
+    environment:
+      POSTGRES_DB: newapi
+      POSTGRES_USER: newapi
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD is required}
+    command: >
+      postgres
+      -c max_connections=${PG_MAX_CONNECTIONS:-500}
+      -c shared_buffers=${PG_SHARED_BUFFERS:-2GB}
+      -c effective_cache_size=${PG_EFFECTIVE_CACHE_SIZE:-6GB}
+      -c work_mem=${PG_WORK_MEM:-10MB}
+      -c maintenance_work_mem=${PG_MAINTENANCE_WORK_MEM:-512MB}
+      -c max_worker_processes=${PG_MAX_WORKER_PROCESSES:-8}
+      -c max_parallel_workers=${PG_MAX_PARALLEL_WORKERS:-8}
+      -c max_parallel_workers_per_gather=${PG_MAX_PARALLEL_WORKERS_PER_GATHER:-4}
+      -c min_wal_size=${PG_MIN_WAL_SIZE:-1GB}
+      -c max_wal_size=${PG_MAX_WAL_SIZE:-4GB}
+      -c checkpoint_completion_target=0.9
+      -c random_page_cost=1.1
+      -c effective_io_concurrency=200
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks: [newapi-net]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U newapi -d newapi"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    container_name: newapi-redis
+    command: >
+      redis-server
+      --maxmemory ${REDIS_MAXMEMORY:-4gb}
+      --maxmemory-policy ${REDIS_MAXMEMORY_POLICY:-allkeys-lru}
+      --maxclients ${REDIS_MAXCLIENTS:-10000}
+      --tcp-backlog ${REDIS_TCP_BACKLOG:-511}
+      --save ""
+      --appendonly no
+      --timeout 0
+      --tcp-keepalive 300
+      --hz 10
+    volumes:
+      - redis_data:/data
+    networks: [newapi-net]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  instance-1:
+    image: ${AUTO_UPDATE_IMAGE:-calciumion/new-api-horizon:latest}
+    container_name: newapi-instance-1
+    environment:
+      <<: *newapi-env
+    depends_on:
+      postgres: {condition: service_healthy}
+      redis: {condition: service_healthy}
+    networks: [newapi-net]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/api/status"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 40s
+
+  instance-2:
+    image: ${AUTO_UPDATE_IMAGE:-calciumion/new-api-horizon:latest}
+    container_name: newapi-instance-2
+    environment:
+      <<: *newapi-env
+    depends_on:
+      postgres: {condition: service_healthy}
+      redis: {condition: service_healthy}
+    networks: [newapi-net]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/api/status"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 40s
+
+  lb-manager:
+    build:
+      context: ./backend
+      args:
+        GO_IMAGE: ${GO_IMAGE:-golang:1.22-alpine}
+        RUNTIME_IMAGE: ${RUNTIME_IMAGE:-alpine:3.20}
+    image: newapi-lb-manager:latest
+    container_name: newapi-lb-manager
+    ports:
+      - "${LB_MANAGER_PORT:-8080}:8080"
+      - "${LB_API_PORT:-8081}:8081"
+      - "${LB_PROXY_PORT:-8082}:8082"
+    environment:
+      PORT: "8080"
+      LB_PROXY_PORT: "8082"
+      INSTANCES: "instance-1:3000,instance-2:3000"
+      MONITOR_INTERVAL: "5"
+      LB_CPU_WEIGHT: "0.3"
+      LB_MEMORY_WEIGHT: "0.2"
+      LB_CONNECTION_WEIGHT: "0.3"
+      LB_LATENCY_WEIGHT: "0.2"
+      AUTO_UPDATE_ENABLED: "true"
+      AUTO_UPDATE_CRON: "0 2 * * *"
+      AUTO_UPDATE_STRATEGY: "rolling"
+      CANARY_PERCENTAGE: "10"
+      ROLLBACK_ON_FAILURE: "true"
+      AUTO_UPDATE_IMAGE: "${AUTO_UPDATE_IMAGE:-calciumion/new-api-horizon:latest}"
+      TZ: ${TZ:-Asia/Shanghai}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    depends_on:
+      - instance-1
+      - instance-2
+    networks: [newapi-net]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+
+  dashboard:
+    build:
+      context: ./frontend
+      args:
+        NODE_IMAGE: ${NODE_IMAGE:-node:22-alpine}
+        NGINX_IMAGE: ${NGINX_IMAGE:-nginx:1.27-alpine}
+    image: newapi-lb-dashboard:latest
+    container_name: newapi-lb-dashboard
+    ports:
+      - "${LB_DASHBOARD_PORT:-8090}:80"
+    depends_on:
+      - lb-manager
+    networks: [newapi-net]
+    restart: unless-stopped
+
+networks:
+  newapi-net:
+    driver: bridge
+
+volumes:
+  postgres_data:
+  redis_data:
