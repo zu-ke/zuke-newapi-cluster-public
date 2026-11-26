@@ -6,6 +6,7 @@
 # 启动: docker compose up -d
 # 说明: 默认值按“性能拉满”设定，未针对服务器规格做保守裁剪；
 #       生产环境请通过 .env 覆盖 DB_PASSWORD / SESSION_SECRET / CRYPTO_SECRET
+#       注意: DB_PASSWORD 请勿包含 @ : / ? & 等 URL 特殊字符（会破坏 SQL_DSN）
 # =============================================================================
 
 # 统一日志配置：限制单文件大小与数量，避免日志写满磁盘
@@ -431,6 +432,7 @@ services:
       HEALTH_CHECK_URL: "http://127.0.0.1:8080"
       HEALTH_CHECK_PATH: "/health"
       CRON_EXPRESSION: "0 */5 * * * *"
+      AUTO_UPDATE_CRON: "0 */5 * * * *"
       ENABLE_AUTO_UPDATE: "true"
       AUTO_ROLLBACK: "true"
     ports:
