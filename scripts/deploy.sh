@@ -1,177 +1,795 @@
-#!/bin/bash
+#!/usr/bin/env bash
+#
+# ============================================================
+#  New API Horizon 负载均衡系统 · 一键部署脚本
+#  文件: scripts/deploy.sh
+#
+#  功能:
+#    1. 检查依赖（Docker / Docker Compose）
+#    2. 生成随机密钥（SESSION_SECRET / CRYPTO_SECRET / 数据库密码）
+#    3. 生成 .env：覆盖全部受支持的环境变量，生产高性能默认值拉满
+#    4. 启动所有服务
+#    5. 等待容器健康检查，并做 HTTP 探测
+#    6. 显示访问地址与常用运维命令
+#
+#  用法:
+#    ./scripts/deploy.sh              # 一键部署
+#    ./scripts/deploy.sh --pull       # 部署前拉取最新镜像
+#    ./scripts/deploy.sh --force      # 重建 .env（旧文件自动备份，密钥会更换）
+#    ./scripts/deploy.sh --env-only   # 只生成 .env，不启动服务
+#
+#  可用环境变量覆盖:
+#    HEALTH_WAIT_TIMEOUT   等待容器健康的超时秒数（默认 300）
+#    HTTP_WAIT_TIMEOUT     单个 HTTP 探测的超时秒数（默认 60）
+#    HEALTH_CHECK_URLS     自定义 HTTP 探测地址，空格分隔
+#    COMPOSE_FILE_PATH     指定 docker-compose 文件路径
+#    ENV_FILE              指定 .env 输出路径（默认与 compose 文件同目录）
+# ============================================================
 
-# New API Horizon 负载均衡系统一键部署脚本
-# 使用方法: ./deploy.sh
+set -Eeuo pipefail
 
-set -e
+# ------------------------------------------------------------
+# 基础路径与全局变量
+# ------------------------------------------------------------
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
+SCRIPT_NAME="$(basename -- "${BASH_SOURCE[0]}")"
 
-echo "================================"
-echo "New API Horizon 负载均衡系统"
-echo "一键部署脚本"
-echo "================================"
-echo
+FORCE_ENV=false
+ENV_ONLY=false
+PULL_IMAGES=false
 
-# 颜色定义
-GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
-RED='\033[0;31m'
-NC='\033[0m' # No Color
+COMPOSE_BIN=()
+COMPOSE_FILE_PATH="${COMPOSE_FILE_PATH:-}"
+COMPOSE_DIR=""
+ENV_FILE="${ENV_FILE:-}"
 
-# 1. 检查依赖
-echo "✓ 检查系统依赖..."
+DEFAULT_HEALTH_URLS=(
+  "http://localhost:3001/api/status"
+  "http://localhost:3002/api/status"
+  "http://localhost/health"
+)
 
-if ! command -v docker &> /dev/null; then
-    echo -e "${RED}错误: Docker 未安装${NC}"
-    echo "请先安装 Docker: https://docs.docker.com/get-docker/"
-    exit 1
+# ------------------------------------------------------------
+# 输出样式
+# ------------------------------------------------------------
+if [[ -t 1 ]]; then
+  C_GREEN=$'\033[0;32m'
+  C_YELLOW=$'\033[0;33m'
+  C_RED=$'\033[0;31m'
+  C_BLUE=$'\033[0;36m'
+  C_BOLD=$'\033[1m'
+  C_RESET=$'\033[0m'
+else
+  C_GREEN=""
+  C_YELLOW=""
+  C_RED=""
+  C_BLUE=""
+  C_BOLD=""
+  C_RESET=""
 fi
 
-if ! command -v docker-compose &> /dev/null; then
-    echo -e "${RED}错误: Docker Compose 未安装${NC}"
-    echo "请先安装 Docker Compose: https://docs.docker.com/compose/install/"
-    exit 1
-fi
+info() { printf '%s[INFO]%s %s\n' "$C_BLUE" "$C_RESET" "$*"; }
+ok()   { printf '%s[ OK ]%s %s\n' "$C_GREEN" "$C_RESET" "$*"; }
+warn() { printf '%s[WARN]%s %s\n' "$C_YELLOW" "$C_RESET" "$*" >&2; }
+err()  { printf '%s[FAIL]%s %s\n' "$C_RED" "$C_RESET" "$*" >&2; }
+die()  { err "$*"; exit 1; }
 
-echo -e "${GREEN}✓ Docker 和 Docker Compose 已安装${NC}"
-
-# 2. 生成随机密钥
-echo
-echo "✓ 生成安全密钥..."
-
-generate_secret() {
-    openssl rand -base64 32 | tr -d "=+/" | cut -c1-32
+step() {
+  printf '\n%s==> [%s] %s%s\n' "$C_BOLD" "$1" "$2" "$C_RESET"
 }
 
-SESSION_SECRET=$(generate_secret)
-CRYPTO_SECRET=$(generate_secret)
-DB_PASSWORD=$(generate_secret)
+usage() {
+  cat <<USAGE
+用法: ./${SCRIPT_NAME} [选项]
 
-echo -e "${GREEN}✓ 密钥生成完成${NC}"
+选项:
+  --pull        启动前拉取最新镜像
+  --force       重新生成 .env（旧文件自动备份，密钥会更换，请谨慎）
+  --env-only    只生成 .env，不启动任何服务
+  -h, --help    显示帮助
 
-# 3. 创建 .env 文件
-echo
-echo "✓ 创建配置文件..."
+说明:
+  脚本会按顺序查找 docker-compose.yml：
+    <项目根>/docker-compose.yml
+    <项目根>/backend/docker-compose.yml
+    <项目根>/docker/docker-compose.yml
+  .env 默认生成在 compose 文件所在目录。
+USAGE
+}
 
-cat > .env << EOF
-# ===== 数据库配置 =====
-DB_PASSWORD=${DB_PASSWORD}
+parse_args() {
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --pull)     PULL_IMAGES=true ;;
+      --force|-f) FORCE_ENV=true ;;
+      --env-only) ENV_ONLY=true ;;
+      -h|--help)  usage; exit 0 ;;
+      *)
+        err "未知参数: $1"
+        usage
+        exit 2
+        ;;
+    esac
+    shift
+  done
+}
+
+# ------------------------------------------------------------
+# 定位 compose 文件与 .env 路径
+# ------------------------------------------------------------
+detect_compose_file() {
+  if [[ -z "$COMPOSE_FILE_PATH" ]]; then
+    local candidates=(
+      "${PROJECT_ROOT}/docker-compose.yml"
+      "${PROJECT_ROOT}/docker-compose.yaml"
+      "${PROJECT_ROOT}/compose.yml"
+      "${PROJECT_ROOT}/compose.yaml"
+      "${PROJECT_ROOT}/backend/docker-compose.yml"
+      "${PROJECT_ROOT}/backend/docker-compose.yaml"
+      "${PROJECT_ROOT}/backend/compose.yml"
+      "${PROJECT_ROOT}/backend/compose.yaml"
+      "${PROJECT_ROOT}/docker/docker-compose.yml"
+      "${PROJECT_ROOT}/docker/docker-compose.yaml"
+    )
+    local f
+    for f in "${candidates[@]}"; do
+      if [[ -f "$f" ]]; then
+        COMPOSE_FILE_PATH="$f"
+        break
+      fi
+    done
+  fi
+
+  if [[ -z "$COMPOSE_FILE_PATH" || ! -f "$COMPOSE_FILE_PATH" ]]; then
+    err "未找到 docker-compose.yml / compose.yml"
+    err "请将 compose 文件放在项目根目录、backend/ 或 docker/ 下，"
+    err "或通过 COMPOSE_FILE_PATH=/path/to/docker-compose.yml 指定。"
+    exit 1
+  fi
+
+  COMPOSE_FILE_PATH="$(cd -- "$(dirname -- "$COMPOSE_FILE_PATH")" && pwd)/$(basename -- "$COMPOSE_FILE_PATH")"
+  COMPOSE_DIR="$(dirname -- "$COMPOSE_FILE_PATH")"
+
+  if [[ -z "$ENV_FILE" ]]; then
+    ENV_FILE="${COMPOSE_DIR}/.env"
+  fi
+}
+
+# ------------------------------------------------------------
+# 1) 依赖检查
+# ------------------------------------------------------------
+check_dependencies() {
+  step "1/5" "检查系统依赖"
+
+  if ! command -v docker >/dev/null 2>&1; then
+    die "未安装 Docker。请先安装：https://docs.docker.com/get-docker/"
+  fi
+
+  if ! docker info >/dev/null 2>&1; then
+    die "Docker 已安装，但守护进程未运行。请启动 Docker 后重试。"
+  fi
+
+  if docker compose version >/dev/null 2>&1; then
+    COMPOSE_BIN=(docker compose)
+  elif command -v docker-compose >/dev/null 2>&1; then
+    COMPOSE_BIN=(docker-compose)
+  else
+    die "未安装 Docker Compose。请安装 compose 插件或 docker-compose 后重试。"
+  fi
+
+  ok "Docker: $(docker --version 2>/dev/null | head -n1 || true)"
+  ok "Compose: $("${COMPOSE_BIN[@]}" version 2>/dev/null | head -n1 || true)"
+  ok "Compose 文件: ${COMPOSE_FILE_PATH}"
+  ok "配置文件: ${ENV_FILE}"
+
+  if [[ -f "${COMPOSE_DIR}/nginx.conf" ]]; then
+    info "已找到 nginx.conf"
+  else
+    warn "未找到 ${COMPOSE_DIR}/nginx.conf；若 compose 使用 Nginx 挂载该文件，Nginx 可能启动失败。"
+  fi
+
+  mkdir -p \
+    "${COMPOSE_DIR}/init-db" \
+    "${COMPOSE_DIR}/data/node1" \
+    "${COMPOSE_DIR}/data/node2" \
+    "${COMPOSE_DIR}/logs/node1" \
+    "${COMPOSE_DIR}/logs/node2" \
+    "${COMPOSE_DIR}/logs/nginx" 2>/dev/null || true
+}
+
+# ------------------------------------------------------------
+# 2) 密钥生成 + .env 生成
+# ------------------------------------------------------------
+generate_secret() {
+  local secret=""
+
+  if command -v openssl >/dev/null 2>&1; then
+    secret="$(openssl rand -hex 32 2>/dev/null || true)"
+  fi
+
+  if [[ -z "$secret" && -r /dev/urandom ]]; then
+    secret="$(od -An -N32 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n' || true)"
+  fi
+
+  if [[ -z "$secret" ]]; then
+    if command -v sha256sum >/dev/null 2>&1; then
+      secret="$(printf '%s-%s-%s-%s' "$(date +%s%N)" "$$" "${RANDOM}" "${RANDOM}${RANDOM}" | sha256sum | awk '{print $1}')"
+    elif command -v shasum >/dev/null 2>&1; then
+      secret="$(printf '%s-%s-%s-%s' "$(date +%s%N)" "$$" "${RANDOM}" "${RANDOM}${RANDOM}" | shasum -a 256 | awk '{print $1}')"
+    else
+      die "无法生成安全随机数：缺少 openssl / /dev/urandom / sha256sum，请先安装 openssl。"
+    fi
+  fi
+
+  if [[ ! "$secret" =~ ^[0-9a-f]{64}$ ]]; then
+    die "随机密钥格式异常（期望 64 位十六进制），请检查 openssl 是否可用。"
+  fi
+
+  printf '%s' "$secret"
+}
+
+write_env_template() {
+  local session_secret="$1"
+  local crypto_secret="$2"
+  local db_password="$3"
+  local sed_tmp="${ENV_FILE}.tmp.$$"
+
+  cat > "$ENV_FILE" <<'ENV_TEMPLATE'
+# ============================================================
+#  New API Horizon 负载均衡系统 · 环境变量配置
+#  生成器: scripts/deploy.sh
+#  ------------------------------------------------------------
+#  说明:
+#    - 覆盖后端全部受支持的环境变量（应用 / 监控采集 / 自动更新 / 数据层）
+#    - 生产高性能预设：连接池、并发、缓冲区、限流全部按上限配置
+#    - 不针对服务器规格做保守限制，部署后请按实际资源压测复核
+#    - 本文件含随机密钥，请妥善保管、备份，切勿提交到版本库
+# ============================================================
+
+# ------------------------------------------------------------
+# 基础配置
+# ------------------------------------------------------------
+PORT=3000
+SESSION_SECRET=__SESSION_SECRET__
+CRYPTO_SECRET=__CRYPTO_SECRET__
+TZ=Asia/Shanghai
+GIN_MODE=release
+# Go 运行时：0 = 使用全部 CPU 核心
+GOMAXPROCS=0
+# GC 触发阈值（默认 100）；提高到 200 可降低 GC 频率、提升吞吐（用内存换性能）
+GOGC=200
+
+# ------------------------------------------------------------
+# 数据库配置（PostgreSQL）
+# ------------------------------------------------------------
+POSTGRES_PASSWORD=__DB_PASSWORD__
+# 连接池参数直接写入 DSN，与下方 DB_* 保持一致
+SQL_DSN="postgres://postgres:${POSTGRES_PASSWORD}@postgres:5432/loadbalancer?sslmode=disable&pool_max_conns=500&pool_min_conns=100"
+LOG_SQL_DSN=
 DB_HOST=postgres
 DB_PORT=5432
-DB_NAME=newapi
-DB_USER=newapi
+DB_NAME=loadbalancer
+DB_USER=postgres
+DB_MAX_OPEN_CONNS=500
+DB_MAX_IDLE_CONNS=200
+DB_CONN_MAX_LIFETIME=3600
 
-# ===== 密钥配置 =====
-SESSION_SECRET=${SESSION_SECRET}
-CRYPTO_SECRET=${CRYPTO_SECRET}
+# ------------------------------------------------------------
+# Redis 配置
+# ------------------------------------------------------------
+REDIS_CONN_STRING="redis://redis:6379/0?pool_size=5000&max_retries=3&dial_timeout=5s"
+REDIS_POOL_SIZE=5000
+REDIS_MAX_RETRIES=3
+REDIS_MIN_RETRY_BACKOFF=8ms
+REDIS_MAX_RETRY_BACKOFF=512ms
+REDIS_DIAL_TIMEOUT=5s
+REDIS_READ_TIMEOUT=3s
+REDIS_WRITE_TIMEOUT=3s
+REDIS_POOL_TIMEOUT=4s
+REDIS_IDLE_TIMEOUT=300s
+REDIS_IDLE_CHECK_FREQUENCY=60s
 
-# ===== 负载均衡配置 =====
-LB_MANAGER_PORT=8080
-LB_API_PORT=8081
-LB_PROXY_PORT=8082
+# ------------------------------------------------------------
+# 缓存配置
+# ------------------------------------------------------------
+MEMORY_CACHE_ENABLED=true
+CACHE_TTL=7200
+CACHE_CLEANUP_INTERVAL=600
 
-# ===== 监控配置 =====
-MONITOR_INTERVAL=5
+# ------------------------------------------------------------
+# 同步配置
+# ------------------------------------------------------------
+SYNC_FREQUENCY=60
+# 留空 = 不定期自动更新渠道（降低后台扫描与数据库压力）
+CHANNEL_UPDATE_FREQUENCY=
+BATCH_UPDATE_ENABLED=true
+BATCH_UPDATE_INTERVAL=1
+
+# ------------------------------------------------------------
+# 节点配置
+# ------------------------------------------------------------
+NODE_TYPE=master
+CLUSTER_MODE=true
+
+# ------------------------------------------------------------
+# 性能优化
+# ------------------------------------------------------------
+STREAM_OPTIMIZATION_ENABLED=true
+MAX_CONCURRENT_REQUESTS=100000
+REQUEST_QUEUE_SIZE=500000
+WORKER_POOL_SIZE=10000
+BUFFER_SIZE=262144
+
+# ------------------------------------------------------------
+# 超时配置（秒）
+# ------------------------------------------------------------
+REQUEST_TIMEOUT=600
+CONNECT_TIMEOUT=30
+READ_TIMEOUT=600
+WRITE_TIMEOUT=600
+IDLE_TIMEOUT=300
+
+# ------------------------------------------------------------
+# 连接池配置
+# ------------------------------------------------------------
+KEEP_ALIVE_ENABLED=true
+KEEP_ALIVE_TIMEOUT=300
+MAX_IDLE_CONNS=10000
+MAX_IDLE_CONNS_PER_HOST=2000
+MAX_CONNS_PER_HOST=5000
+
+# ------------------------------------------------------------
+# HTTP/2 配置
+# ------------------------------------------------------------
+HTTP2_ENABLED=true
+HTTP2_MAX_CONCURRENT_STREAMS=10000
+
+# ------------------------------------------------------------
+# 限流配置
+# ------------------------------------------------------------
+RATE_LIMIT_ENABLED=true
+RATE_LIMIT_RPS=100000
+RATE_LIMIT_BURST=200000
+
+# ------------------------------------------------------------
+# 日志配置
+# ------------------------------------------------------------
+LOG_LEVEL=info
+LOG_FORMAT=json
+LOG_SQL_ENABLED=false
+ACCESS_LOG_ENABLED=true
+SLOW_QUERY_THRESHOLD=1000
+
+# ------------------------------------------------------------
+# 监控配置
+# ------------------------------------------------------------
 METRICS_ENABLED=true
+METRICS_PORT=9090
+HEALTH_CHECK_ENABLED=true
+HEALTH_CHECK_INTERVAL=5
 
-# ===== 自动更新配置 =====
+# ------------------------------------------------------------
+# 告警配置
+# ------------------------------------------------------------
+ALERT_ENABLED=true
+ALERT_CPU_THRESHOLD=90
+ALERT_MEMORY_THRESHOLD=90
+ALERT_LATENCY_THRESHOLD=5000
+ALERT_ERROR_RATE_THRESHOLD=5
+
+# ------------------------------------------------------------
+# Webhook 配置（留空则不推送）
+# ------------------------------------------------------------
+WEBHOOK_URL=
+WEBHOOK_TIMEOUT=10
+
+# ------------------------------------------------------------
+# 安全配置
+# ------------------------------------------------------------
+CORS_ENABLED=true
+CORS_ALLOW_ORIGINS=*
+TRUSTED_PROXIES=
+
+# ------------------------------------------------------------
+# 自动更新配置
+# ------------------------------------------------------------
 AUTO_UPDATE_ENABLED=true
 AUTO_UPDATE_CHECK_INTERVAL=86400
 AUTO_UPDATE_TIME=02:00
 AUTO_UPDATE_STRATEGY=rolling
 CANARY_PERCENTAGE=10
+UPDATE_TIMEOUT=1800
 ROLLBACK_ON_FAILURE=true
 
-# ===== 告警配置 =====
-ALERT_ENABLED=true
-ALERT_CPU_THRESHOLD=80
-ALERT_MEMORY_THRESHOLD=80
-ALERT_LATENCY_THRESHOLD=5000
-ALERT_ERROR_RATE_THRESHOLD=5
-WEBHOOK_URL=
+# ------------------------------------------------------------
+# 负载均衡配置
+# ------------------------------------------------------------
+LB_ALGORITHM=weighted_least_conn
+LB_CPU_WEIGHT=0.3
+LB_MEMORY_WEIGHT=0.2
+LB_CONNECTION_WEIGHT=0.3
+LB_LATENCY_WEIGHT=0.2
+LB_HEALTH_CHECK_INTERVAL=5
+LB_UNHEALTHY_THRESHOLD=3
+LB_HEALTHY_THRESHOLD=2
 
-# ===== New API 实例数量 =====
+# ------------------------------------------------------------
+# 熔断器配置
+# ------------------------------------------------------------
+CIRCUIT_BREAKER_ENABLED=true
+CIRCUIT_BREAKER_THRESHOLD=50
+CIRCUIT_BREAKER_TIMEOUT=30
+CIRCUIT_BREAKER_MAX_REQUESTS=100
+
+# ------------------------------------------------------------
+# 重试策略配置
+# ------------------------------------------------------------
+RETRY_ENABLED=true
+RETRY_MAX_ATTEMPTS=3
+RETRY_INITIAL_BACKOFF=100
+RETRY_MAX_BACKOFF=5000
+RETRY_MULTIPLIER=2
+
+# ------------------------------------------------------------
+# 其他配置
+# ------------------------------------------------------------
+ENABLE_SWAGGER=false
+DEBUG_MODE=false
+GRACEFUL_SHUTDOWN_TIMEOUT=60
+
+# ------------------------------------------------------------
+# 部署拓扑（兼容旧版配置模板）
+# ------------------------------------------------------------
+LB_MANAGER_PORT=8080
+LB_API_PORT=8081
+LB_PROXY_PORT=8082
+MONITOR_INTERVAL=5
 INSTANCE_COUNT=2
-EOF
 
-echo -e "${GREEN}✓ 配置文件创建完成${NC}"
+# ------------------------------------------------------------
+# New API 服务（new-api 镜像支持的高吞吐参数）
+# ------------------------------------------------------------
+CHANNEL_TEST_FREQUENCY=300
+GLOBAL_RATE_LIMIT=1000000
+GLOBAL_API_RATE_LIMIT=1000000
+ENABLE_METRIC=true
+ENABLE_CHANNEL_CACHING=true
+ENABLE_MODEL_CACHING=true
+STREAMING_TIMEOUT=300
 
-# 4. 拉取镜像
-echo
-echo "✓ 拉取 Docker 镜像（可能需要几分钟）..."
+# ------------------------------------------------------------
+# 监控采集器（pkg/monitor，全部拉高）
+# ------------------------------------------------------------
+MONITOR_COLLECT_INTERVAL=2s
+MONITOR_SSH_MAX_CONNECTIONS=500
+MONITOR_SSH_CONNECTION_TIMEOUT=10s
+MONITOR_SSH_COMMAND_TIMEOUT=5s
+MONITOR_SSH_KEEPALIVE_INTERVAL=30s
+MONITOR_SSH_MAX_RETRIES=3
+MONITOR_SSH_RETRY_DELAY=1s
+MONITOR_DOCKER_API_VERSION=1.41
+MONITOR_DOCKER_HOST=unix:///var/run/docker.sock
+MONITOR_DOCKER_REQUEST_TIMEOUT=10s
+MONITOR_DOCKER_MAX_CONCURRENT=200
+MONITOR_HTTP_MAX_IDLE_CONNS=1000
+MONITOR_HTTP_MAX_IDLE_CONNS_PER_HOST=500
+MONITOR_HTTP_IDLE_CONN_TIMEOUT=90s
+MONITOR_HTTP_REQUEST_TIMEOUT=10s
+MONITOR_HTTP_MAX_RETRIES=3
+MONITOR_HTTP_RETRY_DELAY=500ms
+MONITOR_METRICS_BUFFER_SIZE=100000
+MONITOR_WORKER_POOL_SIZE=1000
+MONITOR_BATCH_SIZE=500
+MONITOR_BATCH_FLUSH_INTERVAL=1s
+MONITOR_CHANNEL_BUFFER_SIZE=10000
+MONITOR_ENABLE_PARALLEL_COLLECT=true
+MONITOR_ENABLE_METRICS_CACHE=true
+MONITOR_METRICS_CACHE_TTL=2s
+MONITOR_ENABLE_COMPRESSION=true
+MONITOR_ENABLE_PIPELINING=true
+MONITOR_MAX_CPU_SAMPLE_RATE=100
+MONITOR_MAX_MEMORY_SAMPLE_RATE=100
+MONITOR_MAX_NETWORK_SAMPLE_RATE=100
+MONITOR_MAX_DISK_SAMPLE_RATE=100
 
-docker-compose pull
+# ------------------------------------------------------------
+# 自动更新器（pkg/updater，读取下列环境变量）
+# ------------------------------------------------------------
+DOCKER_REGISTRY=https://registry.hub.docker.com
+IMAGE_NAME=calciumion/new-api
+CURRENT_VERSION=latest
+HEALTH_CHECK_URL=http://localhost:3001
+HEALTH_CHECK_PATH=/api/status
+CRON_EXPRESSION="0 */5 * * * *"
+ENABLE_AUTO_UPDATE=true
+AUTO_ROLLBACK=true
 
-echo -e "${GREEN}✓ 镜像拉取完成${NC}"
+# ------------------------------------------------------------
+# 自动更新器扩展参数（configs/updater.env 同名配置，最大并发拉满）
+# ------------------------------------------------------------
+GRADUAL_STEPS=5,10,25,50,100
+STEP_DELAY=10s
+HEALTH_TIMEOUT=5s
+HEALTH_RETRIES=3
+MAX_CONCURRENT=100
+ROLLBACK_TIMEOUT=30s
+HTTP_TIMEOUT=30s
+ROLLBACK_THRESHOLD=0.2
+ENV_TEMPLATE
 
-# 5. 启动服务
-echo
-echo "✓ 启动所有服务..."
+  sed \
+    -e "s|__SESSION_SECRET__|${session_secret}|g" \
+    -e "s|__CRYPTO_SECRET__|${crypto_secret}|g" \
+    -e "s|__DB_PASSWORD__|${db_password}|g" \
+    "$ENV_FILE" > "$sed_tmp"
 
-docker-compose up -d
-
-echo -e "${GREEN}✓ 服务启动完成${NC}"
-
-# 6. 等待服务就绪
-echo
-echo "✓ 等待服务就绪..."
-
-sleep 15
-
-# 7. 健康检查
-echo
-echo "✓ 执行健康检查..."
-
-check_service() {
-    local url=$1
-    local name=$2
-
-    if curl -f -s "$url" > /dev/null; then
-        echo -e "${GREEN}✓ ${name} 运行正常${NC}"
-        return 0
-    else
-        echo -e "${YELLOW}⚠ ${name} 未响应，可能还在启动中${NC}"
-        return 1
-    fi
+  mv "$sed_tmp" "$ENV_FILE"
 }
 
-check_service "http://localhost:3001/health" "New API 实例 1"
-check_service "http://localhost:3002/health" "New API 实例 2"
-check_service "http://localhost:8080/health" "负载均衡管理器"
+prepare_env_file() {
+  step "2/5" "生成随机密钥并创建 .env"
 
-# 8. 显示部署信息
-echo
-echo "================================"
-echo -e "${GREEN}✓ 部署完成！${NC}"
-echo "================================"
-echo
-echo "访问地址:"
-echo "  - 管理界面: http://localhost:8080"
-echo "  - API 接口: http://localhost:8081"
-echo "  - 负载均衡代理: http://localhost:8082"
-echo
-echo "New API 实例:"
-echo "  - 实例 1: http://localhost:3001"
-echo "  - 实例 2: http://localhost:3002"
-echo
-echo "数据库信息:"
-echo "  - PostgreSQL: localhost:5432"
-echo "  - 数据库名: newapi"
-echo "  - 用户名: newapi"
-echo "  - 密码: ${DB_PASSWORD}"
-echo
-echo "Redis:"
-echo "  - 地址: localhost:6379"
-echo
-echo "密钥信息 (请妥善保存):"
-echo "  - SESSION_SECRET: ${SESSION_SECRET}"
-echo "  - CRYPTO_SECRET: ${CRYPTO_SECRET}"
-echo
-echo "常用命令:"
-echo "  - 查看日志: docker-compose logs -f"
-echo "  - 停止服务: docker-compose stop"
-echo "  - 重启服务: docker-compose restart"
-echo "  - 完全清理: docker-compose down -v"
-echo
-echo "================================"
-echo -e "${GREEN}开始使用 New API Horizon 负载均衡系统！${NC}"
-echo "================================"
+  if [[ -f "$ENV_FILE" && "$FORCE_ENV" != "true" ]]; then
+    ok "检测到已有 ${ENV_FILE}，保留现有配置，不覆盖。"
+    if ! grep -q '^#  生成器: scripts/deploy.sh' "$ENV_FILE" 2>/dev/null; then
+      warn "现有 .env 可能不包含全部高性能配置项；"
+      warn "如需按最新模板重建配置，请执行: ./${SCRIPT_NAME} --force（会更换密钥）"
+    fi
+    return 0
+  fi
+
+  local session_secret crypto_secret db_password
+  info "生成 SESSION_SECRET / CRYPTO_SECRET / 数据库密码（64 位十六进制）..."
+  session_secret="$(generate_secret)"
+  crypto_secret="$(generate_secret)"
+  db_password="$(generate_secret)"
+
+  if [[ -f "$ENV_FILE" ]]; then
+    local backup="${ENV_FILE}.bak.$(date +%Y%m%d%H%M%S)"
+    cp -p "$ENV_FILE" "$backup"
+    warn "已备份旧配置到: ${backup}"
+  fi
+
+  info "写入覆盖全部受支持环境变量的高性能默认配置..."
+  write_env_template "$session_secret" "$crypto_secret" "$db_password"
+  chmod 600 "$ENV_FILE" 2>/dev/null || true
+  ok "配置文件已生成: ${ENV_FILE}"
+
+  if [[ "$FORCE_ENV" == "true" ]]; then
+    warn "注意: --force 会更换 SESSION_SECRET / CRYPTO_SECRET / POSTGRES_PASSWORD。"
+    warn "若沿用已有的 PostgreSQL 数据卷，请同步更新数据库用户密码，否则服务将无法连接数据库。"
+  fi
+}
+
+# ------------------------------------------------------------
+# compose 封装
+# ------------------------------------------------------------
+compose() {
+  "${COMPOSE_BIN[@]}" \
+    --project-directory "$COMPOSE_DIR" \
+    --env-file "$ENV_FILE" \
+    -f "$COMPOSE_FILE_PATH" \
+    "$@"
+}
+
+# ------------------------------------------------------------
+# 4) 启动服务
+# ------------------------------------------------------------
+start_services() {
+  step "3/5" "启动所有服务"
+
+  if [[ "$PULL_IMAGES" == "true" ]]; then
+    info "拉取最新镜像..."
+    compose pull
+    ok "镜像拉取完成"
+  fi
+
+  info "执行 compose up -d --remove-orphans ..."
+  compose up -d --remove-orphans
+  ok "所有服务已启动"
+
+  compose ps || true
+}
+
+# ------------------------------------------------------------
+# 5) 等待健康检查
+# ------------------------------------------------------------
+wait_for_services_healthy() {
+  local timeout="${HEALTH_WAIT_TIMEOUT:-300}"
+  if [[ ! "$timeout" =~ ^[0-9]+$ ]]; then
+    timeout=300
+  fi
+
+  local deadline=$(( $(date +%s) + timeout ))
+  local -a ids=()
+  local container_id status health ready total abnormal
+  local spinner='|/-\'
+  local spin_idx=0
+
+  info "等待容器进入 healthy 状态（最长 ${timeout}s，每 3s 轮询）..."
+
+  while true; do
+    ids=()
+    while IFS= read -r container_id; do
+      [[ -n "$container_id" ]] && ids+=("$container_id")
+    done < <(compose ps -a -q 2>/dev/null || true)
+
+    total=${#ids[@]}
+    ready=0
+    abnormal=0
+
+    if (( total > 0 )); then
+      for container_id in "${ids[@]}"; do
+        status="$(docker inspect -f '{{.State.Status}}' "$container_id" 2>/dev/null || echo unknown)"
+        health="$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$container_id" 2>/dev/null || echo none)"
+
+        if [[ "$status" == "running" && ( "$health" == "healthy" || "$health" == "none" ) ]]; then
+          ready=$((ready + 1))
+        elif [[ "$status" == "exited" || "$status" == "dead" ]]; then
+          abnormal=$((abnormal + 1))
+        fi
+      done
+    fi
+
+    if (( total > 0 && ready == total )); then
+      printf '\r\033[K'
+      return 0
+    fi
+
+    if (( abnormal > 0 )); then
+      printf '\r\033[K'
+      err "检测到 ${abnormal} 个容器已退出或处于 dead 状态。"
+      return 1
+    fi
+
+    if (( $(date +%s) >= deadline )); then
+      printf '\r\033[K'
+      err "等待超时（${timeout}s）：${ready}/${total} 个容器已就绪。"
+      compose ps || true
+      return 1
+    fi
+
+    printf '\r%s 就绪 %s/%s，剩余约 %ss ...' \
+      "${spinner:spin_idx%4:1}" "$ready" "$total" "$((deadline - $(date +%s)))"
+    spin_idx=$((spin_idx + 1))
+    sleep 3
+  done
+}
+
+http_probe() {
+  local url="$1"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsS --max-time 5 -o /dev/null "$url" >/dev/null 2>&1
+  elif command -v wget >/dev/null 2>&1; then
+    wget -q --spider --timeout=5 "$url" >/dev/null 2>&1
+  else
+    return 2
+  fi
+}
+
+probe_http_endpoints() {
+  if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
+    warn "未检测到 curl/wget，跳过 HTTP 探测（容器健康检查已通过）。"
+    return 0
+  fi
+
+  local urls_spec="${HEALTH_CHECK_URLS:-}"
+  local -a urls=()
+  if [[ -n "$urls_spec" ]]; then
+    read -r -a urls <<< "$urls_spec"
+  else
+    urls=("${DEFAULT_HEALTH_URLS[@]}")
+  fi
+
+  local wait_seconds="${HTTP_WAIT_TIMEOUT:-60}"
+  if [[ ! "$wait_seconds" =~ ^[0-9]+$ ]]; then
+    wait_seconds=60
+  fi
+
+  local url deadline
+  for url in "${urls[@]}"; do
+    deadline=$(( $(date +%s) + wait_seconds ))
+    local passed=false
+    while true; do
+      if http_probe "$url"; then
+        passed=true
+        break
+      fi
+      if (( $(date +%s) >= deadline )); then
+        break
+      fi
+      sleep 2
+    done
+
+    if [[ "$passed" == "true" ]]; then
+      ok "HTTP 探测通过: ${url}"
+    else
+      warn "HTTP 探测未通过: ${url}（容器已健康，可能是路由/端口未就绪）"
+    fi
+  done
+}
+
+# ------------------------------------------------------------
+# 6) 部署结果与访问地址
+# ------------------------------------------------------------
+print_access_info() {
+  local server_ip=""
+  server_ip="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
+  if [[ -z "$server_ip" ]]; then
+    server_ip="<服务器IP>"
+  fi
+
+  local compose_display="${COMPOSE_BIN[*]}"
+
+  step "5/5" "部署完成"
+
+  cat <<EOF
+${C_GREEN}${C_BOLD}所有服务已启动并通过健康检查。${C_RESET}
+
+${C_BOLD}访问地址（本机）${C_RESET}
+  系统入口 (Nginx) : http://localhost          # 80
+  系统入口 (HTTPS) : https://localhost         # 443，需自备证书
+  New API 实例 1   : http://localhost:3001
+  New API 实例 2   : http://localhost:3002
+  健康检查         : http://localhost:3001/api/status
+
+${C_BOLD}访问地址（外部）${C_RESET}
+  http://${server_ip}
+  http://${server_ip}:3001
+
+${C_BOLD}数据服务${C_RESET}
+  PostgreSQL : localhost:5432   库: loadbalancer   用户: postgres
+  Redis      : localhost:6379
+
+${C_BOLD}配置与运维${C_RESET}
+  配置文件   : ${ENV_FILE}
+               （含随机密钥，权限 600，请妥善备份，不要提交到版本库）
+  查看状态   : cd "${COMPOSE_DIR}" && ${compose_display} ps
+  查看日志   : cd "${COMPOSE_DIR}" && ${compose_display} logs -f --tail=100
+  停止服务   : cd "${COMPOSE_DIR}" && ${compose_display} down
+  重新部署   : ./${SCRIPT_NAME}
+  更新镜像   : ./${SCRIPT_NAME} --pull
+
+  说明: 若修改了端口映射或使用自定义 compose 文件，请以
+        "${compose_display} ps" 的输出为准。
+EOF
+}
+
+# ------------------------------------------------------------
+# 主流程
+# ------------------------------------------------------------
+main() {
+  parse_args "$@"
+
+  printf '%s\n' "============================================================"
+  printf '%s\n' "  New API Horizon 负载均衡系统 · 一键部署"
+  printf '%s\n' "  高性能生产配置（连接池 / 并发 / 缓存 全部拉满）"
+  printf '%s\n' "============================================================"
+  printf '  项目根目录: %s\n' "$PROJECT_ROOT"
+
+  detect_compose_file
+
+  if [[ "$ENV_ONLY" == "true" ]]; then
+    prepare_env_file
+    ok ".env 已就绪（--env-only 模式，未启动服务）。"
+    exit 0
+  fi
+
+  check_dependencies
+  prepare_env_file
+  start_services
+
+  step "4/5" "等待健康检查"
+  if ! wait_for_services_healthy; then
+    err "健康检查未通过，输出最近 80 行日志："
+    compose logs --tail=80 2>/dev/null || true
+    die "部署未完成：请排查上方日志后重新执行 ./${SCRIPT_NAME}"
+  fi
+  ok "全部容器健康"
+
+  probe_http_endpoints
+  print_access_info
+}
+
+main "$@"
