@@ -368,3 +368,112 @@ services:
           cpus: "4"
           memory: 8G
     logging: *default-logging
+
+  # ===========================================================================
+  # 负载均衡管理器（管理 8080 / API 8081 / 代理 8082 / 指标 9090）
+  # ===========================================================================
+  lb-manager:
+    image: newapi-lb-manager:latest
+    # 如需在服务器上直接构建，取消下面两行注释并在本目录提供 Dockerfile
+    # build:
+    #   context: .
+    container_name: newapi-lb-manager
+    restart: unless-stopped
+    environment:
+      <<: *newapi-env
+      PORT: "8080"
+      LB_MANAGER_PORT: "8080"
+      LB_API_PORT: "8081"
+      LB_PROXY_PORT: "8082"
+      INSTANCE_COUNT: "2"
+      INSTANCES: "newapi-1:3000,newapi-2:3000"
+      MONITOR_INTERVAL: "5"
+      GOMAXPROCS: "4"
+      GOMEMLIMIT: "6GiB"
+
+      # ===== 监控采集模块（pkg/monitor 高性能默认值）=====
+      MONITOR_COLLECT_INTERVAL: "5s"
+      MONITOR_SSH_MAX_CONNECTIONS: "100"
+      MONITOR_SSH_CONNECTION_TIMEOUT: "10s"
+      MONITOR_SSH_COMMAND_TIMEOUT: "5s"
+      MONITOR_SSH_KEEPALIVE_INTERVAL: "30s"
+      MONITOR_SSH_MAX_RETRIES: "3"
+      MONITOR_SSH_RETRY_DELAY: "1s"
+      MONITOR_DOCKER_API_VERSION: "1.41"
+      MONITOR_DOCKER_HOST: "unix:///var/run/docker.sock"
+      MONITOR_DOCKER_REQUEST_TIMEOUT: "10s"
+      MONITOR_DOCKER_MAX_CONCURRENT: "50"
+      MONITOR_HTTP_MAX_IDLE_CONNS: "200"
+      MONITOR_HTTP_MAX_IDLE_CONNS_PER_HOST: "100"
+      MONITOR_HTTP_IDLE_CONN_TIMEOUT: "90s"
+      MONITOR_HTTP_REQUEST_TIMEOUT: "10s"
+      MONITOR_HTTP_MAX_RETRIES: "3"
+      MONITOR_HTTP_RETRY_DELAY: "500ms"
+      MONITOR_METRICS_BUFFER_SIZE: "10000"
+      MONITOR_WORKER_POOL_SIZE: "100"
+      MONITOR_BATCH_SIZE: "100"
+      MONITOR_BATCH_FLUSH_INTERVAL: "1s"
+      MONITOR_CHANNEL_BUFFER_SIZE: "1000"
+      MONITOR_ENABLE_PARALLEL_COLLECT: "true"
+      MONITOR_ENABLE_METRICS_CACHE: "true"
+      MONITOR_METRICS_CACHE_TTL: "2s"
+      MONITOR_ENABLE_COMPRESSION: "true"
+      MONITOR_ENABLE_PIPELINING: "true"
+      MONITOR_MAX_CPU_SAMPLE_RATE: "100"
+      MONITOR_MAX_MEMORY_SAMPLE_RATE: "100"
+      MONITOR_MAX_NETWORK_SAMPLE_RATE: "100"
+      MONITOR_MAX_DISK_SAMPLE_RATE: "100"
+
+      # ===== 自动更新模块（cmd/updater 读取的变量）=====
+      DOCKER_REGISTRY: "https://registry.hub.docker.com"
+      IMAGE_NAME: "loadbalancer/app"
+      CURRENT_VERSION: "latest"
+      HEALTH_CHECK_URL: "http://127.0.0.1:8080"
+      HEALTH_CHECK_PATH: "/health"
+      CRON_EXPRESSION: "0 */5 * * * *"
+      ENABLE_AUTO_UPDATE: "true"
+      AUTO_ROLLBACK: "true"
+    ports:
+      - "8080:8080"
+      - "8081:8081"
+      - "8082:8082"
+      - "127.0.0.1:9090:9090"
+    # 一键部署/自动更新需要操作宿主机 Docker（安全敏感，不需要时可移除）
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      newapi-1:
+        condition: service_started
+      newapi-2:
+        condition: service_started
+    networks:
+      - lb_network
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8080/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    deploy:
+      resources:
+        limits:
+          cpus: "4"
+          memory: 8G
+        reservations:
+          cpus: "2"
+          memory: 4G
+    logging: *default-logging
+
+networks:
+  lb_network:
+    driver: bridge
+
+volumes:
+  postgres_data:
+    driver: local
+  redis_data:
+    driver: local

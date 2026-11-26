@@ -21,8 +21,15 @@
 ```bash
 cp config/env.high-performance .env
 # 修改 .env 中的 DB_PASSWORD
-docker compose up -d --build
+docker compose up -d
 ```
+
+默认拉取已发布的镜像（本地没有时自动构建）：
+
+| 镜像 | 说明 |
+|------|------|
+| `zukedog/zuke-newapi-cluster-manager` | 负载均衡管理器 |
+| `zukedog/zuke-newapi-cluster-dashboard` | 管理面板 |
 
 | 入口 | 地址 |
 |------|------|
