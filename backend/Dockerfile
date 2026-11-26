@@ -1,5 +1,5 @@
 # 基础镜像可通过构建参数替换（国内环境可指向镜像加速源）
-ARG GO_IMAGE=golang:1.22-alpine
+ARG GO_IMAGE=golang:1.26-alpine
 ARG RUNTIME_IMAGE=alpine:3.20
 
 # ---------- 构建阶段 ----------

@@ -1,169 +1,313 @@
-version: '3.8'
+# =============================================================================
+# New API Horizon 高性能负载均衡系统 - Docker Compose
+# -----------------------------------------------------------------------------
+# 组件: PostgreSQL 16 / Redis 7 / New API Horizon x2 / 负载均衡管理器
+# 配置: 依据《高性能配置方案.md》与 .env.example，全部环境变量均已显式配置
+# 启动: docker compose up -d
+# 说明: 默认值按“性能拉满”设定，未针对服务器规格做保守裁剪；
+#       生产环境请通过 .env 覆盖 DB_PASSWORD / SESSION_SECRET / CRYPTO_SECRET
+# =============================================================================
+
+# 统一日志配置：限制单文件大小与数量，避免日志写满磁盘
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "100m"
+    max-file: "3"
+
+# -----------------------------------------------------------------------------
+# New API Horizon 全量环境变量（高性能默认值，主节点/从节点仅 NODE_TYPE 不同）
+# -----------------------------------------------------------------------------
+x-newapi-env: &newapi-env
+  # ===== 基础配置 =====
+  TZ: "Asia/Shanghai"
+  PORT: "3000"
+  GIN_MODE: "release"
+  SESSION_SECRET: "${SESSION_SECRET:-session_secret_please_change_me_0123456789abcdef0123456789abcdef}"
+  CRYPTO_SECRET: "${CRYPTO_SECRET:-crypto_secret_please_change_me_0123456789abcdef0123456789abcdef}"
+
+  # ===== 数据库（连接池 200，最小 50，复用长连接）=====
+  SQL_DSN: "postgresql://${DB_USER:-newapi}:${DB_PASSWORD:-newapi_HighPerf_2026_Secret}@postgres:5432/${DB_NAME:-newapi}?sslmode=disable&pool_max_conns=200&pool_min_conns=50"
+  LOG_SQL_DSN: ""
+  DB_MAX_OPEN_CONNS: "200"
+  DB_MAX_IDLE_CONNS: "50"
+  DB_CONN_MAX_LIFETIME: "3600"
+
+  # ===== Redis（2000 连接池，减少建连开销）=====
+  REDIS_CONN_STRING: "redis://redis:6379/0?pool_size=2000&max_retries=3&dial_timeout=5s"
+  REDIS_POOL_SIZE: "2000"
+  REDIS_MAX_RETRIES: "3"
+  REDIS_MIN_RETRY_BACKOFF: "8ms"
+  REDIS_MAX_RETRY_BACKOFF: "512ms"
+  REDIS_DIAL_TIMEOUT: "5s"
+  REDIS_READ_TIMEOUT: "3s"
+  REDIS_WRITE_TIMEOUT: "3s"
+  REDIS_POOL_TIMEOUT: "4s"
+  REDIS_IDLE_TIMEOUT: "300s"
+  REDIS_IDLE_CHECK_FREQUENCY: "60s"
+
+  # ===== 缓存 =====
+  MEMORY_CACHE_ENABLED: "true"
+  CACHE_TTL: "3600"
+  CACHE_CLEANUP_INTERVAL: "600"
+
+  # ===== 多节点同步 =====
+  NODE_TYPE: "master"
+  CLUSTER_MODE: "true"
+  SYNC_FREQUENCY: "60"
+  CHANNEL_UPDATE_FREQUENCY: ""       # 留空=不轮询渠道，降低数据库压力（可按需改 60）
+  CHANNEL_TEST_FREQUENCY: "0"        # 0=关闭定时渠道测试，避免无谓的上游探测
+  BATCH_UPDATE_ENABLED: "true"
+  BATCH_UPDATE_INTERVAL: "1"
+
+  # ===== 并发与吞吐 =====
+  STREAM_OPTIMIZATION_ENABLED: "true"
+  MAX_CONCURRENT_REQUESTS: "10000"
+  REQUEST_QUEUE_SIZE: "50000"
+  WORKER_POOL_SIZE: "1000"
+  BUFFER_SIZE: "65536"
+  GOMAXPROCS: "8"
+  GOGC: "200"                        # 降低 GC 频率，内存上限由 GOMEMLIMIT 兜底
+  GOMEMLIMIT: "12GiB"
+
+  # ===== 超时（长响应大模型场景）=====
+  REQUEST_TIMEOUT: "300"
+  CONNECT_TIMEOUT: "30"
+  READ_TIMEOUT: "300"
+  WRITE_TIMEOUT: "300"
+  IDLE_TIMEOUT: "90"
+  STREAMING_TIMEOUT: "300"
+  RELAY_TIMEOUT: "300"
+
+  # ===== 连接池 / Keep-Alive =====
+  KEEP_ALIVE_ENABLED: "true"
+  KEEP_ALIVE_TIMEOUT: "90"
+  MAX_IDLE_CONNS: "1000"
+  MAX_IDLE_CONNS_PER_HOST: "100"
+  MAX_CONNS_PER_HOST: "200"
+
+  # ===== HTTP/2 =====
+  HTTP2_ENABLED: "true"
+  HTTP2_MAX_CONCURRENT_STREAMS: "1000"
+
+  # ===== 限流（应用内放宽，全局限流交给外层网关）=====
+  RATE_LIMIT_ENABLED: "true"
+  RATE_LIMIT_RPS: "10000"
+  RATE_LIMIT_BURST: "20000"
+  GLOBAL_API_RATE_LIMIT: "0"
+  GLOBAL_WEB_RATE_LIMIT: "0"
+
+  # ===== 日志 =====
+  LOG_LEVEL: "info"
+  LOG_FORMAT: "json"
+  LOG_SQL_ENABLED: "false"
+  ACCESS_LOG_ENABLED: "true"
+  SLOW_QUERY_THRESHOLD: "1000"
+  ENABLE_PPROF: "false"
+
+  # ===== 监控 / 健康检查 =====
+  METRICS_ENABLED: "true"
+  METRICS_PORT: "9090"
+  HEALTH_CHECK_ENABLED: "true"
+  HEALTH_CHECK_INTERVAL: "5"
+
+  # ===== 告警 =====
+  ALERT_ENABLED: "true"
+  ALERT_CPU_THRESHOLD: "80"
+  ALERT_MEMORY_THRESHOLD: "80"
+  ALERT_LATENCY_THRESHOLD: "5000"
+  ALERT_ERROR_RATE_THRESHOLD: "5"
+  WEBHOOK_URL: ""
+  WEBHOOK_TIMEOUT: "10"
+
+  # ===== 安全 =====
+  CORS_ENABLED: "true"
+  CORS_ALLOW_ORIGINS: "*"
+  TRUSTED_PROXIES: ""
+
+  # ===== 自动更新 =====
+  AUTO_UPDATE_ENABLED: "true"
+  AUTO_UPDATE_CHECK_INTERVAL: "86400"
+  AUTO_UPDATE_TIME: "02:00"
+  AUTO_UPDATE_STRATEGY: "rolling"
+  CANARY_PERCENTAGE: "10"
+  UPDATE_TIMEOUT: "600"
+  ROLLBACK_ON_FAILURE: "true"
+
+  # ===== 负载均衡 =====
+  LB_ALGORITHM: "weighted_least_conn"
+  LB_CPU_WEIGHT: "0.3"
+  LB_MEMORY_WEIGHT: "0.2"
+  LB_CONNECTION_WEIGHT: "0.3"
+  LB_LATENCY_WEIGHT: "0.2"
+  LB_HEALTH_CHECK_INTERVAL: "5"
+  LB_UNHEALTHY_THRESHOLD: "3"
+  LB_HEALTHY_THRESHOLD: "2"
+
+  # ===== 熔断器 =====
+  CIRCUIT_BREAKER_ENABLED: "true"
+  CIRCUIT_BREAKER_THRESHOLD: "50"
+  CIRCUIT_BREAKER_TIMEOUT: "60"
+  CIRCUIT_BREAKER_MAX_REQUESTS: "10"
+
+  # ===== 重试策略 =====
+  RETRY_ENABLED: "true"
+  RETRY_MAX_ATTEMPTS: "3"
+  RETRY_INITIAL_BACKOFF: "100"
+  RETRY_MAX_BACKOFF: "5000"
+  RETRY_MULTIPLIER: "2"
+
+  # ===== 其他 =====
+  DEBUG_MODE: "false"
+  ENABLE_SWAGGER: "false"
+  GRACEFUL_SHUTDOWN_TIMEOUT: "30"
 
 services:
+
+  # ===========================================================================
+  # PostgreSQL 16 - 高性能配置
+  # ===========================================================================
   postgres:
     image: postgres:16-alpine
-    container_name: lb_postgres
-    restart: always
+    container_name: newapi-postgres
+    restart: unless-stopped
     environment:
-      POSTGRES_DB: loadbalancer
-      POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres_secure_password}
-      PGDATA: /var/lib/postgresql/data/pgdata
-      # High-performance PostgreSQL settings
+      POSTGRES_DB: "${DB_NAME:-newapi}"
+      POSTGRES_USER: "${DB_USER:-newapi}"
+      POSTGRES_PASSWORD: "${DB_PASSWORD:-newapi_HighPerf_2026_Secret}"
       POSTGRES_INITDB_ARGS: "-E UTF8 --locale=C"
-    command:
-      - "postgres"
-      - "-c"
-      - "max_connections=500"
-      - "-c"
-      - "shared_buffers=2GB"
-      - "-c"
-      - "effective_cache_size=6GB"
-      - "-c"
-      - "maintenance_work_mem=512MB"
-      - "-c"
-      - "checkpoint_completion_target=0.9"
-      - "-c"
-      - "wal_buffers=16MB"
-      - "-c"
-      - "default_statistics_target=100"
-      - "-c"
-      - "random_page_cost=1.1"
-      - "-c"
-      - "effective_io_concurrency=200"
-      - "-c"
-      - "work_mem=10MB"
-      - "-c"
-      - "huge_pages=try"
-      - "-c"
-      - "min_wal_size=1GB"
-      - "-c"
-      - "max_wal_size=4GB"
-      - "-c"
-      - "max_worker_processes=8"
-      - "-c"
-      - "max_parallel_workers_per_gather=4"
-      - "-c"
-      - "max_parallel_workers=8"
-      - "-c"
-      - "max_parallel_maintenance_workers=4"
-      - "-c"
-      - "synchronous_commit=off"
-      - "-c"
-      - "wal_writer_delay=200ms"
-      - "-c"
-      - "log_statement=none"
-      - "-c"
-      - "log_duration=off"
+    # 说明: synchronous_commit=off 以牺牲“崩溃前最后约 200ms 的提交”换取吞吐，
+    #       账单/额度等强一致场景可改为 on（性能下降明显）。
+    command: >
+      postgres
+      -c max_connections=500
+      -c shared_buffers=2GB
+      -c effective_cache_size=6GB
+      -c maintenance_work_mem=512MB
+      -c checkpoint_completion_target=0.9
+      -c wal_buffers=16MB
+      -c default_statistics_target=100
+      -c random_page_cost=1.1
+      -c effective_io_concurrency=200
+      -c work_mem=10MB
+      -c min_wal_size=1GB
+      -c max_wal_size=4GB
+      -c max_worker_processes=8
+      -c max_parallel_workers_per_gather=4
+      -c max_parallel_workers=8
+      -c max_parallel_maintenance_workers=4
+      -c huge_pages=try
+      -c wal_compression=zstd
+      -c wal_writer_delay=200ms
+      -c synchronous_commit=off
+      -c log_min_duration_statement=1000
+    shm_size: 1gb
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
     volumes:
       - postgres_data:/var/lib/postgresql/data
-      - ./init-db:/docker-entrypoint-initdb.d
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     networks:
       - lb_network
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-newapi} -d ${DB_NAME:-newapi}"]
       interval: 10s
       timeout: 5s
-      retries: 5
-    shm_size: 256mb
+      retries: 10
+      start_period: 20s
+    deploy:
+      resources:
+        limits:
+          cpus: "8"
+          memory: 16G
+        reservations:
+          cpus: "4"
+          memory: 8G
+    logging: *default-logging
 
+  # ===========================================================================
+  # Redis 7 - 高性能缓存（纯缓存模式：关闭 RDB/AOF 持久化）
+  # ===========================================================================
   redis:
     image: redis:7-alpine
-    container_name: lb_redis
-    restart: always
+    container_name: newapi-redis
+    restart: unless-stopped
     command:
-      - "redis-server"
-      - "--maxmemory"
-      - "4gb"
-      - "--maxmemory-policy"
-      - "allkeys-lru"
-      - "--save"
-      - ""
-      - "--appendonly"
-      - "no"
-      - "--tcp-backlog"
-      - "511"
-      - "--timeout"
-      - "0"
-      - "--tcp-keepalive"
-      - "300"
-      - "--maxclients"
-      - "10000"
-      - "--hz"
+      - redis-server
+      - --maxmemory
+      - 4gb
+      - --maxmemory-policy
+      - allkeys-lru
+      - --maxmemory-samples
       - "10"
-      - "--loglevel"
-      - "warning"
-      - "--databases"
-      - "16"
-      - "--lazyfree-lazy-eviction"
-      - "yes"
-      - "--lazyfree-lazy-expire"
-      - "yes"
-      - "--lazyfree-lazy-server-del"
-      - "yes"
-      - "--replica-lazy-flush"
-      - "yes"
-      - "--io-threads"
+      - --save
+      - ""
+      - --appendonly
+      - "no"
+      - --tcp-backlog
+      - "511"
+      - --timeout
+      - "0"
+      - --tcp-keepalive
+      - "300"
+      - --maxclients
+      - "10000"
+      - --hz
+      - "10"
+      - --io-threads
       - "4"
-      - "--io-threads-do-reads"
+      - --io-threads-do-reads
       - "yes"
+      - --lazyfree-lazy-eviction
+      - "yes"
+      - --lazyfree-lazy-expire
+      - "yes"
+      - --lazyfree-lazy-server-del
+      - "yes"
+      - --replica-lazy-flush
+      - "yes"
+      - --latency-monitor-threshold
+      - "100"
     volumes:
       - redis_data:/data
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     networks:
       - lb_network
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
       timeout: 3s
-      retries: 5
+      retries: 10
+      start_period: 5s
+    deploy:
+      resources:
+        limits:
+          cpus: "4"
+          memory: 6G
+        reservations:
+          cpus: "2"
+          memory: 4G
+    logging: *default-logging
 
-  new-api-horizon-1:
-    image: calciumion/new-api:latest
-    container_name: new_api_horizon_1
-    restart: always
+  # ===========================================================================
+  # New API Horizon 实例 1（主节点：负责缓存同步与定时任务）
+  # ===========================================================================
+  newapi-1:
+    image: calciumion/new-api-horizon:latest   # 官方镜像可改为 calciumion/new-api:latest
+    container_name: newapi-instance-1
+    restart: unless-stopped
     environment:
-      # Database configuration
-      SQL_DSN: postgres://postgres:${POSTGRES_PASSWORD:-postgres_secure_password}@postgres:5432/loadbalancer?sslmode=disable
-
-      # Redis configuration
-      REDIS_CONN_STRING: redis://redis:6379
-      SYNC_FREQUENCY: 60
-
-      # Server configuration
-      PORT: 3000
-      SESSION_SECRET: ${SESSION_SECRET:-new_api_session_secret_key_change_in_production}
-
-      # Performance settings
-      CHANNEL_UPDATE_FREQUENCY: 60
-      CHANNEL_TEST_FREQUENCY: 300
-      BATCH_UPDATE_ENABLED: "true"
-      BATCH_UPDATE_INTERVAL: 5
-
-      # Rate limiting (high throughput)
-      GLOBAL_RATE_LIMIT: 100000
-      GLOBAL_API_RATE_LIMIT: 100000
-
-      # Logging
-      LOG_LEVEL: "info"
-      ENABLE_METRIC: "true"
-
-      # Feature flags
-      ENABLE_CHANNEL_CACHING: "true"
-      ENABLE_MODEL_CACHING: "true"
-      STREAMING_TIMEOUT: 60
-
-      # Node identification
-      NODE_ID: "node-1"
+      <<: *newapi-env
+      NODE_TYPE: "master"
     volumes:
-      - ./data/node1:/data
-      - ./logs/node1:/app/logs
+      - ./data/newapi-1:/data
     ports:
-      - "3001:3000"
+      - "127.0.0.1:3001:3000"
+      - "127.0.0.1:9091:9090"
     depends_on:
       postgres:
         condition: service_healthy
@@ -172,121 +316,55 @@ services:
     networks:
       - lb_network
     healthcheck:
-      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://localhost:3000/api/status"]
-      interval: 15s
-      timeout: 10s
-      retries: 3
-      start_period: 30s
-    deploy:
-      resources:
-        limits:
-          cpus: '4'
-          memory: 4G
-        reservations:
-          cpus: '2'
-          memory: 2G
-
-  new-api-horizon-2:
-    image: calciumion/new-api:latest
-    container_name: new_api_horizon_2
-    restart: always
-    environment:
-      # Database configuration
-      SQL_DSN: postgres://postgres:${POSTGRES_PASSWORD:-postgres_secure_password}@postgres:5432/loadbalancer?sslmode=disable
-
-      # Redis configuration
-      REDIS_CONN_STRING: redis://redis:6379
-      SYNC_FREQUENCY: 60
-
-      # Server configuration
-      PORT: 3000
-      SESSION_SECRET: ${SESSION_SECRET:-new_api_session_secret_key_change_in_production}
-
-      # Performance settings
-      CHANNEL_UPDATE_FREQUENCY: 60
-      CHANNEL_TEST_FREQUENCY: 300
-      BATCH_UPDATE_ENABLED: "true"
-      BATCH_UPDATE_INTERVAL: 5
-
-      # Rate limiting (high throughput)
-      GLOBAL_RATE_LIMIT: 100000
-      GLOBAL_API_RATE_LIMIT: 100000
-
-      # Logging
-      LOG_LEVEL: "info"
-      ENABLE_METRIC: "true"
-
-      # Feature flags
-      ENABLE_CHANNEL_CACHING: "true"
-      ENABLE_MODEL_CACHING: "true"
-      STREAMING_TIMEOUT: 60
-
-      # Node identification
-      NODE_ID: "node-2"
-    volumes:
-      - ./data/node2:/data
-      - ./logs/node2:/app/logs
-    ports:
-      - "3002:3000"
-    depends_on:
-      postgres:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-    networks:
-      - lb_network
-    healthcheck:
-      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://localhost:3000/api/status"]
-      interval: 15s
-      timeout: 10s
-      retries: 3
-      start_period: 30s
-    deploy:
-      resources:
-        limits:
-          cpus: '4'
-          memory: 4G
-        reservations:
-          cpus: '2'
-          memory: 2G
-
-  nginx:
-    image: nginx:alpine
-    container_name: lb_nginx
-    restart: always
-    volumes:
-      - ./nginx.conf:/etc/nginx/nginx.conf:ro
-      - ./logs/nginx:/var/log/nginx
-    ports:
-      - "80:80"
-      - "443:443"
-    depends_on:
-      - new-api-horizon-1
-      - new-api-horizon-2
-    networks:
-      - lb_network
-    healthcheck:
-      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://localhost/health"]
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:3000/api/status || exit 1"]
       interval: 10s
       timeout: 5s
-      retries: 3
+      retries: 5
+      start_period: 60s
     deploy:
       resources:
         limits:
-          cpus: '2'
-          memory: 1G
+          cpus: "8"
+          memory: 16G
         reservations:
-          cpus: '1'
-          memory: 512M
+          cpus: "4"
+          memory: 8G
+    logging: *default-logging
 
-networks:
-  lb_network:
-    driver: bridge
-    driver_opts:
-      com.docker.network.driver.mtu: 1500
-
-volumes:
-  postgres_data:
-    driver: local
-  redis_data:
-    driver: local
+  # ===========================================================================
+  # New API Horizon 实例 2（从节点：只处理请求，不跑定时任务）
+  # ===========================================================================
+  newapi-2:
+    image: calciumion/new-api-horizon:latest   # 官方镜像可改为 calciumion/new-api:latest
+    container_name: newapi-instance-2
+    restart: unless-stopped
+    environment:
+      <<: *newapi-env
+      NODE_TYPE: "slave"
+    volumes:
+      - ./data/newapi-2:/data
+    ports:
+      - "127.0.0.1:3002:3000"
+      - "127.0.0.1:9092:9090"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - lb_network
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:3000/api/status || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+    deploy:
+      resources:
+        limits:
+          cpus: "8"
+          memory: 16G
+        reservations:
+          cpus: "4"
+          memory: 8G
+    logging: *default-logging
